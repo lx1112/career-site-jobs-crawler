@@ -1193,6 +1193,18 @@ var BREAKER_SHARE = 0.9;
 function breakerOpen(tried, errors, live) {
   return tried >= BREAKER_AFTER && live === 0 && errors >= tried * BREAKER_SHARE;
 }
+var CRAWL_BUDGET_MS = 210 * 6e4;
+var RETRY_BUDGET_MS = 240 * 6e4;
+function rotate(items, crawlIndex2) {
+  if (items.length < 2) return items;
+  const at = crawlIndex2 * 7919 % items.length;
+  return [...items.slice(at), ...items.slice(0, at)];
+}
+function nextFails(prev, st, systemWide, unreached2) {
+  if (st === "live") return 0;
+  if (st === "error" && !systemWide && !unreached2) return prev + 1;
+  return prev;
+}
 
 // jobs/crawler.ts
 var args = process.argv.slice(2);
@@ -1250,11 +1262,22 @@ async function pace(ats, slower) {
   nextStart[ats] = at + gap * slower;
   await sleep(at - Date.now());
 }
-async function crawlAts(ats, queue, workers, slower) {
-  const pass = { tried: 0, errors: 0, live: 0, open: false };
+var unreached = /* @__PURE__ */ new Set();
+var crawlIndex = Math.floor(started / 432e5);
+async function crawlAts(ats, queue, workers, slower, deadline) {
+  const pass = { tried: 0, errors: 0, live: 0, open: false, late: false };
   const worker = async () => {
     for (let b = queue.shift(); b; b = queue.shift()) {
       const key = `${ats}:${b.slug}`;
+      if (pass.late || Date.now() > deadline) {
+        if (!pass.late) console.log(`crawl: ${ats} out of time after ${pass.tried} boards (${pass.errors} errors); the other ${queue.length + 1} are left for the next crawl`);
+        pass.late = true;
+        status[key] = "error";
+        unreached.add(key);
+        continue;
+      }
+      if (PACE_MS[ats] && pass.tried && pass.tried % 1e3 === 0)
+        console.log(`crawl: ${ats} ${pass.tried} boards, ${pass.errors} errors, ${Math.round((Date.now() - started) / 1e3)} s`);
       if (pass.open || breakerOpen(pass.tried, pass.errors, pass.live)) {
         if (!pass.open) console.log(`crawl: ${ats} errored on ${pass.errors} of the first ${pass.tried} boards; the other ${queue.length + 1} are marked errored without a request`);
         pass.open = true;
@@ -1293,20 +1316,21 @@ async function crawlAts(ats, queue, workers, slower) {
 }
 await Promise.all(
   CRAWLED_ATS.map(async (ats) => {
-    await crawlAts(ats, boards.filter((b) => b.ats === ats), PER_ATS[ats] ?? WORKERS, 1);
+    await crawlAts(ats, rotate(boards.filter((b) => b.ats === ats), crawlIndex), PER_ATS[ats] ?? WORKERS, 1, started + CRAWL_BUDGET_MS);
     console.log(`crawl: ${ats} done after ${Math.round((Date.now() - started) / 1e3)} s (${counts.jobs} jobs so far)`);
   })
 );
-var failed = boards.filter((b) => status[`${b.ats}:${b.slug}`] === "error");
+var failed = boards.filter((b) => status[`${b.ats}:${b.slug}`] === "error" && !unreached.has(`${b.ats}:${b.slug}`));
 if (failed.length) {
   console.log(`retry: ${failed.length} boards errored; second pass after ${RETRY_PAUSE_MS / 1e3} s`);
   await sleep(RETRY_PAUSE_MS);
   const crawled = (ats) => boards.filter((b) => b.ats === ats).length;
   const retried = CRAWLED_ATS.filter((ats) => !systemDown(failed.filter((b) => b.ats === ats).length, crawled(ats)));
   for (const ats of CRAWLED_ATS) if (!retried.includes(ats)) console.log(`retry: ${ats} skipped (most of its boards errored)`);
-  await Promise.all(retried.map((ats) => crawlAts(ats, failed.filter((b) => b.ats === ats), 2, 2)));
+  await Promise.all(retried.map((ats) => crawlAts(ats, failed.filter((b) => b.ats === ats), 2, 2, started + RETRY_BUDGET_MS)));
 }
 counts.error = boards.filter((b) => status[`${b.ats}:${b.slug}`] === "error").length;
+if (unreached.size) console.log(`crawl: ${unreached.size} boards not reached in time (counted under errors, fail counts unchanged)`);
 var errorsByAts = {};
 for (const b of boards) if (status[`${b.ats}:${b.slug}`] === "error") errorsByAts[b.ats] = (errorsByAts[b.ats] ?? 0) + 1;
 flushText();
@@ -1326,7 +1350,7 @@ if (prune) {
   const kept = [];
   for (const b of directory.boards) {
     const st = status[`${b.ats}:${b.slug}`];
-    const fails = st === "error" ? (b.fails ?? 0) + (down.has(b.ats) ? 0 : 1) : st === "live" ? 0 : b.fails ?? 0;
+    const fails = nextFails(b.fails ?? 0, st, down.has(b.ats), unreached.has(`${b.ats}:${b.slug}`));
     if (st === "gone" || fails >= (FAIL_LIMIT_BY_ATS[b.ats] ?? FAIL_LIMIT)) dropped.push({ ats: b.ats, slug: b.slug });
     else kept.push(fails ? { ats: b.ats, slug: b.slug, fails } : { ats: b.ats, slug: b.slug });
   }
