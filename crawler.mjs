@@ -15,10 +15,17 @@ var timeoutMs = 6e4;
 function setRequestTimeout(ms) {
   timeoutMs = ms;
 }
+var RateLimitedError = class extends Error {
+};
+var retryRateLimited = () => true;
+function setRetryRateLimited(retry) {
+  retryRateLimited = retry;
+}
 async function request(url, init = {}) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const res = await fetch(url, { ...init, headers: { ...UA, ...init.headers }, signal: AbortSignal.timeout(timeoutMs) }).catch(() => null);
     if (res?.ok) return res;
+    if (res?.status === 429 && !retryRateLimited(url)) throw new RateLimitedError(`Rate limited: ${url}`);
     if (res && res.status !== 429 && res.status < 500) return null;
     await new Promise((r) => setTimeout(r, 1e3 * 2 ** attempt));
   }
@@ -950,11 +957,11 @@ function partsOf(gz2, size = PART_BYTES) {
 }
 var jobKey = (j) => `${j.ats}:${j.board}:${j.jobId}`;
 var historyId = (crawledAt2) => crawledAt2.slice(0, 16).replace(":", "");
-function diffSnapshots(previous, current, status2) {
+function diffSnapshots(previous2, current, status2) {
   const board = (j) => `${j.ats}:${j.board}`;
   const before = /* @__PURE__ */ new Map();
   const prevBoards = /* @__PURE__ */ new Map();
-  for (const j of previous) {
+  for (const j of previous2) {
     before.set(jobKey(j), j);
     prevBoards.set(board(j), (prevBoards.get(board(j)) ?? 0) + 1);
   }
@@ -1100,10 +1107,10 @@ function mergeByKey(jobs) {
   const list = (xs) => xs.length ? xs.slice(0, MAX_PLACES).join("; ") + (xs.length > MAX_PLACES ? `; +${xs.length - MAX_PLACES} more` : "") : null;
   return [...byKey.values()].map(({ job, locations, countries }) => ({ ...job, location: list(locations), country: list(countries) }));
 }
-function indexDiff(previous, current, status2) {
+function indexDiff(previous2, current, status2) {
   const before = /* @__PURE__ */ new Set();
   const beforeBoard = /* @__PURE__ */ new Map();
-  for (const j of previous) {
+  for (const j of previous2) {
     const k = jobKey(j);
     before.add(k);
     beforeBoard.set(k, `${j.ats}:${j.board}`);
@@ -1205,6 +1212,34 @@ function nextFails(prev, st, systemWide, unreached2) {
   if (st === "error" && !systemWide && !unreached2) return prev + 1;
   return prev;
 }
+var RATE_PAUSE_MS = 65 * 6e4;
+var RATE_SLOWER = 2;
+var RATE_MAX_STOPS = 2;
+var CARRY_DAYS = 7;
+var CARRY_DAYS_BY_ATS = { workable: 14 };
+var daysSince = (date, today2) => Math.round((Date.parse(today2) - Date.parse(date)) / 864e5);
+function carryForward(previous2, status2, seen, previousDate, today2) {
+  const jobs = [];
+  const boards2 = /* @__PURE__ */ new Set();
+  const ok = /* @__PURE__ */ new Map();
+  for (const j of previous2) {
+    const b = `${j.ats}:${j.board}`;
+    let keep = ok.get(b);
+    if (keep === void 0) {
+      keep = status2[b] === "error" && daysSince(seen(b) ?? previousDate, today2) <= (CARRY_DAYS_BY_ATS[j.ats] ?? CARRY_DAYS);
+      ok.set(b, keep);
+    }
+    if (!keep) continue;
+    jobs.push(j);
+    boards2.add(b);
+  }
+  return { jobs, boards: boards2 };
+}
+function nextSeen(prev, st, carried2, today2, previousDate) {
+  if (st === "live") return today2;
+  if (carried2 && !prev) return previousDate;
+  return prev;
+}
 
 // jobs/crawler.ts
 var args = process.argv.slice(2);
@@ -1215,7 +1250,7 @@ var upload = !args.includes("--no-upload");
 var prune = args.includes("--prune");
 var PER_ATS = { workable: 2, workday: 4 };
 var WORKERS = 8;
-var PACE_MS = { workable: 700 };
+var PACE_MS = { workable: 36e3 };
 var COOLDOWN_MS = 3e4;
 var RETRY_PAUSE_MS = 6e4;
 var FAIL_LIMIT = 3;
@@ -1223,6 +1258,7 @@ var FAIL_LIMIT_BY_ATS = { workday: 10 };
 var CRAWLED_ATS = ["greenhouse", "lever", "ashby", "workable", "smartrecruiters", "recruitee", "workday"];
 var LIMIT = { smartrecruiters: 200, workday: 2e3 };
 setRequestTimeout(2e4);
+setRetryRateLimited((url) => !url.includes("workable.com"));
 var withContent = process.env.JOBS_CONTENT !== "0";
 var facts = /* @__PURE__ */ new Map();
 var tallies = /* @__PURE__ */ new Map();
@@ -1255,11 +1291,12 @@ var status = {};
 var counts = { live: 0, gone: 0, error: 0, jobs: 0 };
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 var nextStart = {};
+var rate = {};
 async function pace(ats, slower) {
   const gap = PACE_MS[ats];
   if (!gap) return;
   const at = Math.max(Date.now(), nextStart[ats] ?? 0);
-  nextStart[ats] = at + gap * slower;
+  nextStart[ats] = at + gap * slower * (rate[ats]?.slower ?? 1);
   await sleep(at - Date.now());
 }
 var unreached = /* @__PURE__ */ new Set();
@@ -1269,8 +1306,9 @@ async function crawlAts(ats, queue, workers, slower, deadline) {
   const worker = async () => {
     for (let b = queue.shift(); b; b = queue.shift()) {
       const key = `${ats}:${b.slug}`;
-      if (pass.late || Date.now() > deadline) {
-        if (!pass.late) console.log(`crawl: ${ats} out of time after ${pass.tried} boards (${pass.errors} errors); the other ${queue.length + 1} are left for the next crawl`);
+      const stopped = (rate[ats]?.stops ?? 0) >= RATE_MAX_STOPS;
+      if (pass.late || stopped || Date.now() > deadline) {
+        if (!pass.late) console.log(`crawl: ${ats} ${stopped ? "rate-limited" : "out of time"} after ${pass.tried} boards (${pass.errors} errors); the other ${queue.length + 1} are left for the next crawl`);
         pass.late = true;
         status[key] = "error";
         unreached.add(key);
@@ -1305,8 +1343,20 @@ async function crawlAts(ats, queue, workers, slower, deadline) {
         } catch (e) {
           console.error(`content: ${key}: ${e.message}`);
         }
-      } catch {
+      } catch (e) {
         status[key] = "error";
+        if (e instanceof RateLimitedError && PACE_MS[ats]) {
+          unreached.add(key);
+          const r = rate[ats] ??= { stops: 0, slower: 1, pausedUntil: 0 };
+          if (Date.now() >= r.pausedUntil) {
+            r.stops++;
+            r.slower *= RATE_SLOWER;
+            r.pausedUntil = Date.now() + RATE_PAUSE_MS;
+            nextStart[ats] = Math.max(nextStart[ats] ?? 0, r.pausedUntil);
+            console.log(`crawl: ${ats} answered 429 after ${pass.tried} boards (stop ${r.stops} of ${RATE_MAX_STOPS}); ${r.stops >= RATE_MAX_STOPS ? "stopping for this crawl" : `pausing ${Math.round(RATE_PAUSE_MS / 6e4)} min, then ${Math.round(PACE_MS[ats] * r.slower / 1e3)} s a board`}`);
+          }
+          continue;
+        }
         pass.errors++;
         if (PACE_MS[ats]) nextStart[ats] = Math.max(nextStart[ats] ?? 0, Date.now() + COOLDOWN_MS);
       }
@@ -1316,7 +1366,8 @@ async function crawlAts(ats, queue, workers, slower, deadline) {
 }
 await Promise.all(
   CRAWLED_ATS.map(async (ats) => {
-    await crawlAts(ats, rotate(boards.filter((b) => b.ats === ats), crawlIndex), PER_ATS[ats] ?? WORKERS, 1, started + CRAWL_BUDGET_MS);
+    const queue = rotate(boards.filter((b) => b.ats === ats), crawlIndex).sort((x, y) => (x.seen ?? "").localeCompare(y.seen ?? ""));
+    await crawlAts(ats, queue, PER_ATS[ats] ?? WORKERS, 1, started + CRAWL_BUDGET_MS);
     console.log(`crawl: ${ats} done after ${Math.round((Date.now() - started) / 1e3)} s (${counts.jobs} jobs so far)`);
   })
 );
@@ -1330,11 +1381,42 @@ if (failed.length) {
   await Promise.all(retried.map((ats) => crawlAts(ats, failed.filter((b) => b.ats === ats), 2, 2, started + RETRY_BUDGET_MS)));
 }
 counts.error = boards.filter((b) => status[`${b.ats}:${b.slug}`] === "error").length;
-if (unreached.size) console.log(`crawl: ${unreached.size} boards not reached in time (counted under errors, fail counts unchanged)`);
+if (unreached.size) console.log(`crawl: ${unreached.size} boards not read (out of time or rate-limited; counted under errors, fail counts unchanged)`);
 var errorsByAts = {};
 for (const b of boards) if (status[`${b.ats}:${b.slug}`] === "error") errorsByAts[b.ats] = (errorsByAts[b.ats] ?? 0) + 1;
 flushText();
 var crawledAt = (/* @__PURE__ */ new Date()).toISOString();
+var uploadUrl = process.env.JOBS_UPLOAD_URL;
+var uploadAuth = { authorization: `Bearer ${process.env.JOBS_SECRET ?? ""}` };
+var previousManifest = null;
+var previous = null;
+if (upload && uploadUrl && process.env.JOBS_SECRET) {
+  try {
+    const prev = await fetch(`${uploadUrl}/latest`, { headers: uploadAuth });
+    if (prev.ok) {
+      const pm = await prev.json();
+      const chunks = [];
+      for (let i = 0; i < pm.parts; i++) {
+        const r = await fetch(`${uploadUrl}/${pm.date}/part/${i}`, { headers: uploadAuth });
+        if (!r.ok) throw new Error(`previous part ${i}: HTTP ${r.status}`);
+        chunks.push(Buffer.from(await r.arrayBuffer()));
+      }
+      previous = gunzipSync(Buffer.concat(chunks)).toString("utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+      previousManifest = pm;
+    }
+  } catch (e) {
+    console.error(`previous snapshot: ${e.message} (no carry-forward, no history this crawl)`);
+  }
+}
+var seenOf = new Map(directory.boards.map((b) => [`${b.ats}:${b.slug}`, b.seen]));
+var today = crawledAt.slice(0, 10);
+var carried = /* @__PURE__ */ new Set();
+if (previous && previousManifest) {
+  const c = carryForward(previous, status, (b) => seenOf.get(b), previousManifest.crawledAt.slice(0, 10), today);
+  for (const j of c.jobs) lines.push(JSON.stringify(j));
+  carried = c.boards;
+  console.log(`carry: ${c.jobs.length} jobs on ${c.boards.size} unread boards kept from ${previousManifest.crawledAt} (read live within the last 7 days)`);
+}
 var gz = gzipSync(lines.join("\n"));
 mkdirSync("out", { recursive: true });
 writeFileSync("out/jobs.jsonl.gz", gz);
@@ -1350,9 +1432,11 @@ if (prune) {
   const kept = [];
   for (const b of directory.boards) {
     const st = status[`${b.ats}:${b.slug}`];
-    const fails = nextFails(b.fails ?? 0, st, down.has(b.ats), unreached.has(`${b.ats}:${b.slug}`));
+    const k = `${b.ats}:${b.slug}`;
+    const fails = nextFails(b.fails ?? 0, st, down.has(b.ats), unreached.has(k));
+    const seen = nextSeen(b.seen, st, carried.has(k), today, previousManifest?.crawledAt.slice(0, 10) ?? today);
     if (st === "gone" || fails >= (FAIL_LIMIT_BY_ATS[b.ats] ?? FAIL_LIMIT)) dropped.push({ ats: b.ats, slug: b.slug });
-    else kept.push(fails ? { ats: b.ats, slug: b.slug, fails } : { ats: b.ats, slug: b.slug });
+    else kept.push({ ats: b.ats, slug: b.slug, ...fails && { fails }, ...seen && { seen } });
   }
   writeFileSync(file, JSON.stringify({ ...directory, boards: kept }));
   const goneFile = join(dirname(file), "gone.json");
@@ -1379,16 +1463,8 @@ if (upload) {
   };
   try {
     const auth = { authorization: `Bearer ${secret}` };
-    const prev = await fetch(`${url}/latest`, { headers: auth });
-    if (prev.ok) {
-      const pm = await prev.json();
-      const chunks = [];
-      for (let i = 0; i < pm.parts; i++) {
-        const r = await fetch(`${url}/${pm.date}/part/${i}`, { headers: auth });
-        if (!r.ok) throw new Error(`previous part ${i}: HTTP ${r.status}`);
-        chunks.push(Buffer.from(await r.arrayBuffer()));
-      }
-      const previous = gunzipSync(Buffer.concat(chunks)).toString("utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    if (previous && previousManifest) {
+      const pm = previousManifest;
       const current = lines.map((l) => JSON.parse(l));
       const d = diffSnapshots(previous, current, status);
       const id = historyId(crawledAt);
@@ -1463,7 +1539,7 @@ if (upload) {
       } catch (e) {
         console.error(`index: sync failed (run npm run jobs-index-load to rebuild): ${e.message}`);
       }
-    } else console.log(`history: no previous snapshot (HTTP ${prev.status}); skipped`);
+    } else console.log("history: no previous snapshot; skipped");
   } catch (e) {
     console.error(`history: skipped: ${e.message}`);
   }
