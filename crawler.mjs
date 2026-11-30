@@ -1410,12 +1410,33 @@ if (upload && uploadUrl && process.env.JOBS_SECRET) {
 }
 var seenOf = new Map(directory.boards.map((b) => [`${b.ats}:${b.slug}`, b.seen]));
 var today = crawledAt.slice(0, 10);
-var carried = /* @__PURE__ */ new Set();
+var carried = /* @__PURE__ */ new Map();
 if (previous && previousManifest) {
-  const c = carryForward(previous, status, (b) => seenOf.get(b), previousManifest.crawledAt.slice(0, 10), today);
+  const from = previousManifest.crawledAt.slice(0, 10);
+  const c = carryForward(previous, status, (b) => seenOf.get(b), from, today);
   for (const j of c.jobs) lines.push(JSON.stringify(j));
-  carried = c.boards;
-  console.log(`carry: ${c.jobs.length} jobs on ${c.boards.size} unread boards kept from ${previousManifest.crawledAt} (read live within the last 7 days)`);
+  for (const b of c.boards) carried.set(b, from);
+  console.log(`carry: ${c.jobs.length} jobs on ${c.boards.size} unread boards kept from ${previousManifest.crawledAt} (read live within 7 days, Workable 14)`);
+}
+var carryFrom = process.env.JOBS_CARRY_FROM ?? "";
+if (/^\d{4}-\d{2}-\d{2}$/.test(carryFrom) && upload && uploadUrl && process.env.JOBS_SECRET) {
+  try {
+    const chunks = [];
+    for (let i = 0; i < 20; i++) {
+      const r = await fetch(`${uploadUrl}/${carryFrom}/part/${i}`, { headers: uploadAuth });
+      if (r.status === 404) break;
+      if (!r.ok) throw new Error(`part ${i}: HTTP ${r.status}`);
+      chunks.push(Buffer.from(await r.arrayBuffer()));
+    }
+    if (!chunks.length) throw new Error("no parts (expired?)");
+    const seed = gunzipSync(Buffer.concat(chunks)).toString("utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    const c = carryForward(seed.filter((j) => !carried.has(`${j.ats}:${j.board}`)), status, (b) => seenOf.get(b), carryFrom, today);
+    for (const j of c.jobs) lines.push(JSON.stringify(j));
+    for (const b of c.boards) carried.set(b, carryFrom);
+    console.log(`carry: ${c.jobs.length} more jobs on ${c.boards.size} unread boards kept from the ${carryFrom} snapshot (JOBS_CARRY_FROM)`);
+  } catch (e) {
+    console.error(`carry from ${carryFrom}: ${e.message} (skipped)`);
+  }
 }
 var gz = gzipSync(lines.join("\n"));
 mkdirSync("out", { recursive: true });
@@ -1434,7 +1455,7 @@ if (prune) {
     const st = status[`${b.ats}:${b.slug}`];
     const k = `${b.ats}:${b.slug}`;
     const fails = nextFails(b.fails ?? 0, st, down.has(b.ats), unreached.has(k));
-    const seen = nextSeen(b.seen, st, carried.has(k), today, previousManifest?.crawledAt.slice(0, 10) ?? today);
+    const seen = nextSeen(b.seen, st, carried.has(k), today, carried.get(k) ?? today);
     if (st === "gone" || fails >= (FAIL_LIMIT_BY_ATS[b.ats] ?? FAIL_LIMIT)) dropped.push({ ats: b.ats, slug: b.slug });
     else kept.push({ ats: b.ats, slug: b.slug, ...fails && { fails }, ...seen && { seen } });
   }
