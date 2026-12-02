@@ -1,4 +1,5 @@
-# Rebuilds boards.json from Common Crawl's URL index once a month (and on demand).
+# Rebuilds boards.json from Common Crawl's URL index once a month (and on demand). Two crawls, not three: three ran past
+# the 300-minute limit on 2026-12-01 (each crawl takes ~1.5 h; the newest two overlap the months between runs).
 name: directory
 
 on:
@@ -19,7 +20,7 @@ jobs:
         with:
           node-version: 24
       - name: Build the directory
-        run: node directory.mjs 3 && node merge-directory.mjs boards.json boards.json jobs/data/boards-cc.json --exclude gone.json
+        run: node directory.mjs 2 && node merge-directory.mjs boards.json boards.json jobs/data/boards-cc.json --exclude gone.json
       - name: Commit it
         run: |
           git config user.name "github-actions[bot]"
