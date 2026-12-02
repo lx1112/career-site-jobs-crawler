@@ -1127,6 +1127,9 @@ var LEVEL_MATCH = {
   intern: `(title : (${INTERN_WORDS}) NOT title : (${SENIOR_WORDS}))`,
   entry: `(title : (${INTERN_WORDS} OR junior OR jr OR (new AND grad) OR (new AND graduate) OR graduate OR graduates OR (entry AND level) OR apprentice OR apprenticeship OR trainee OR (early AND career) OR (university AND grad) OR (recent AND graduate) OR associate) NOT title : (${SENIOR_WORDS}))`
 };
+var OUT_COLUMNS = INDEX_COLUMNS.filter((c) => c !== "tags" && c !== "place").join(", ");
+var SEEN_SQL = `strftime('%Y-%m-%dT%H:%M:%fZ', ${EPOCH2 / 1e3} + (rowid / 1000000) * 60, 'unixepoch')`;
+var DATED_SQL = `CASE WHEN posted_at IS NOT NULL AND posted_at < ${SEEN_SQL} THEN posted_at ELSE ${SEEN_SQL} END`;
 
 // src/jobs/profile.ts
 var ACTIVITY_BATCH = 2e3;
