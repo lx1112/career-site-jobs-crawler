@@ -1,6 +1,9 @@
 // Builds the directory of company job boards (F4, archive/notes/f4-plan.md) from Common Crawl's URL index:
 // every URL crawled under an ATS's board host gives a company slug. Writes jobs/data/boards-cc.json.
-//   node jobs/directory.mjs [crawls=3]
+//   node jobs/directory.mjs [crawls=3] [minutes=240]
+// Stops asking for pages after [minutes] and keeps what it read: the index is slow on some days, and a job killed at its
+// 300-minute limit commits nothing (2026-12-01 and 2026-12-04). Workday is read last, after every other system in all
+// crawls: it is the largest source and its boards refuse the crawler (notes/workday-challenge.md).
 import { mkdirSync, writeFileSync } from "node:fs";
 
 const SOURCES = [
@@ -23,8 +26,11 @@ const SOURCES = [
 const SKIP = new Set(["", "embed", "api", "v1", "jobs", "assets", "static", "favicon.ico", "robots.txt", "sitemap.xml", "careers", "j", "o", "oauth", "login", "search", "c", "www", "app", "cdn", "help", "support"]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const deadline = Date.now() + Number(process.argv[3] ?? 240) * 60_000;
+const late = () => Date.now() > deadline;
+
 async function get(url, tries = 6) {
-  for (let i = 0; i < tries; i++) {
+  for (let i = 0; i < tries && !(i && late()); i++) {
     try {
       const res = await fetch(url, { headers: { "user-agent": "onchaincheck-jobs-directory/1.0 (+https://onchaincheck.dev)" }, signal: AbortSignal.timeout(90_000) });
       if (res.ok) return await res.text();
@@ -38,8 +44,16 @@ async function get(url, tries = 6) {
 const nCrawls = Number(process.argv[2] ?? 3);
 const crawls = JSON.parse(await get("https://index.commoncrawl.org/collinfo.json")).slice(0, nCrawls).map((c) => c.id);
 const boards = new Map(); // "ats:slug" -> hits
-for (const crawl of crawls) {
-  for (const src of SOURCES) {
+const isWorkday = (src) => src.ats === "workday";
+const passes = [SOURCES.filter((s) => !isWorkday(s)), SOURCES.filter(isWorkday)];
+let skipped = 0;
+for (const [crawl, sources] of passes.flatMap((sources) => crawls.map((c) => [c, sources]))) {
+  for (const src of sources) {
+    if (late()) {
+      skipped++;
+      console.log(`${crawl} ${src.pattern}: skipped, out of time`);
+      continue;
+    }
     const base = `https://index.commoncrawl.org/${crawl}-index?url=${encodeURIComponent(src.pattern)}&output=json&fl=url`;
     let pages = 1;
     try {
@@ -49,6 +63,11 @@ for (const crawl of crawls) {
     }
     let found = 0;
     for (let page = 0; page < pages; page++) {
+      if (late()) {
+        skipped++;
+        console.log(`${crawl} ${src.pattern}: stopped at page ${page + 1}/${pages}, out of time`);
+        break;
+      }
       let text = "";
       try {
         text = await get(`${base}&page=${page}`);
@@ -79,6 +98,8 @@ for (const crawl of crawls) {
     save(); // after each source, so a stalled index doesn't lose what was read
   }
 }
+if (!boards.size) throw new Error("no boards read: the index did not answer");
+if (skipped) console.log(`out of time: ${skipped} sources skipped or cut short; the next run reads them again`);
 const by = {};
 for (const b of save()) by[b.ats] = (by[b.ats] ?? 0) + 1;
 console.log("boards by ATS:", by);

@@ -6,6 +6,10 @@ on:
   schedule:
     - cron: "41 2 3 * *"
   workflow_dispatch:
+    inputs:
+      minutes:
+        description: Stop reading the index after this many minutes and commit what was read
+        default: "240"
 
 permissions:
   contents: write
@@ -19,8 +23,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      # directory.mjs stops itself before the job limit. The pull picks up boards.json commits crawls made meanwhile.
       - name: Build the directory
-        run: node directory.mjs 2 && node merge-directory.mjs boards.json boards.json jobs/data/boards-cc.json --exclude gone.json
+        env:
+          MINUTES: ${{ inputs.minutes || '240' }}
+        run: node directory.mjs 2 "$MINUTES" && git pull --quiet --ff-only && node merge-directory.mjs boards.json boards.json jobs/data/boards-cc.json --exclude gone.json
       - name: Commit it
         run: |
           git config user.name "github-actions[bot]"
